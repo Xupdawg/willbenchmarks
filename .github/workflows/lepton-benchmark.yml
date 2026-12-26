@@ -1,0 +1,321 @@
+# Standalone experiment. Does not check out Will, use secrets, or build the app.
+name: Will - Lepton benchmark
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lepton-benchmark.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BENCHDIR: ${{ runner.temp }}/will-lepton-benchmark
+    steps:
+      - name: Prepare pinned Rust benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$BENCHDIR/src" "$BENCHDIR/inputs"
+          cd "$BENCHDIR"
+
+          cat > Cargo.toml <<'TOML'
+          [package]
+          name = "will-lepton-benchmark"
+          version = "0.0.1"
+          edition = "2024"
+
+          [dependencies]
+          lepton_jpeg = "=0.5.8"
+
+          [profile.release]
+          debug = false
+          lto = "thin"
+          TOML
+
+          cat > src/main.rs <<'RUST'
+          use lepton_jpeg::{
+              decode_lepton, encode_lepton, EnabledFeatures,
+              SingleThreadPool, StreamPosition,
+          };
+          use std::error::Error;
+          use std::fs::{File, OpenOptions};
+          use std::io::{self, BufReader, BufWriter, Write};
+          use std::sync::OnceLock;
+
+          const LIMIT: u64 = 10 * 1024 * 1024;
+          const BLOCK: usize = 32 * 1024;
+          static POOL: OnceLock<SingleThreadPool> = OnceLock::new();
+
+          // Benchmark only. Keep output on disk and enforce a byte limit.
+          struct BoundedWriter {
+              inner: BufWriter<File>,
+              total: u64,
+              limit: u64,
+          }
+          impl Write for BoundedWriter {
+              fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                  if data.len() as u64 > self.limit - self.total {
+                      return Err(io::Error::other("output size limit exceeded"));
+                  }
+                  let n = self.inner.write(data)?;
+                  self.total += n as u64;
+                  Ok(n)
+              }
+              fn flush(&mut self) -> io::Result<()> {
+                  self.inner.flush()
+              }
+          }
+          impl StreamPosition for BoundedWriter {
+              fn position(&mut self) -> u64 {
+                  self.total
+              }
+          }
+
+          fn run() -> Result<(), Box<dyn Error>> {
+              let args: Vec<String> = std::env::args().collect();
+              if args.len() != 5 || !matches!(args[1].as_str(), "encode" | "decode") {
+                  return Err("usage: will-lepton-benchmark encode|decode input output original_bytes".into());
+              }
+              let encode = args[1] == "encode";
+              let original_bytes: u64 = args[4].parse()?;
+              if original_bytes == 0 || original_bytes > LIMIT {
+                  return Err("invalid original byte limit".into());
+              }
+              let input = File::open(&args[2])?;
+              let input_size = input.metadata()?.len();
+              if input_size == 0 || input_size > LIMIT * 2 ||
+                  (encode && input_size != original_bytes) {
+                  return Err("invalid input size".into());
+              }
+              let mut source = BufReader::with_capacity(BLOCK, input);
+              let output = OpenOptions::new()
+                  .write(true).create_new(true).open(&args[3])?;
+              let mut destination = BoundedWriter {
+                  inner: BufWriter::with_capacity(BLOCK, output),
+                  total: 0,
+                  limit: if encode { LIMIT * 2 } else { original_bytes },
+              };
+
+              let mut config = if encode {
+                  EnabledFeatures::compat_lepton_vector_write()
+              } else {
+                  EnabledFeatures::compat_lepton_vector_read()
+              };
+              config.max_processor_threads = 1;
+              config.max_partitions = 1;
+              config.max_jpeg_width = 6000;
+              config.max_jpeg_height = 6000;
+              config.max_jpeg_file_size = LIMIT as u32;
+              config.progressive = true;
+              config.stop_reading_at_eoi = false;
+              config.reject_dqts_with_zeros = true;
+              config.accept_invalid_dht = false;
+
+              let pool = POOL.get_or_init(SingleThreadPool::default);
+              if encode {
+                  encode_lepton(&mut source, &mut destination, &config, pool)
+                      .map_err(|e| format!("encode: {e:?}"))?;
+              } else {
+                  decode_lepton(&mut source, &mut destination, &config, pool)
+                      .map_err(|e| format!("decode: {e:?}"))?;
+                  if destination.total != original_bytes {
+                      return Err("decoded size mismatch".into());
+                  }
+              }
+              destination.flush()?;
+              destination.inner.get_ref().sync_all()?;
+              Ok(())
+          }
+
+          fn main() {
+              if let Err(e) = run() {
+                  eprintln!("{e}");
+                  std::process::exit(1);
+              }
+          }
+          RUST
+
+          rustup toolchain install stable --profile minimal
+          rustup run stable rustc --version
+          rustup run stable cargo build --release
+          rustup run stable cargo tree
+
+      - name: Benchmark exact JPEG recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BENCHDIR"
+          python3 - <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import statistics
+          import subprocess
+          import time
+          import urllib.request
+
+          # The first four are the exact fixtures from the earlier JPEG XL
+          # benchmark. The last two are maintained Lepton test fixtures.
+          exif = "https://raw.githubusercontent.com/ianare/exif-samples/5332a9cf0220e9c6c93f88a187daa90808051e10/"
+          lepton = "https://raw.githubusercontent.com/microsoft/lepton_jpeg_rust/ce9584042c4c23abd40e71af21f74992458b29d2/"
+          fixtures = [
+              ("camera-orientation.jpg", exif + "jpg/orientation/landscape_6.jpg", "a05082c57819232106a0612f57268efab011f7a2a477483b878a2b4509cd8e59", "450×600", False),
+              ("camera-jolla.jpg", exif + "jpg/mobile/jolla.jpg", "ee6bc1200cf8b1b26f5b60d8294d9617e8099f6dfdd7a4757a424f332360f5e3", "3264×2448", False),
+              ("camera-nokia.jpg", exif + "jpg/mobile/HMD_Nokia_8.3_5G.jpg", "9be023624ccd5846beeb5b02d9b571251ef5bd8ed820389a430d114029f58eda", "4608×1976", False),
+              ("camera-canon.jpg", exif + "jpg/hdr/canon_hdr_NO.jpg", "fa2127ebab1b3930c998ab262795044262f41dda7eaf0f7a21a773cff48c8696", "2048×1536", False),
+              ("iphoneprogressive.jpg", lepton + "images/iphoneprogressive.jpg", "c603ae02aed9ce967a29e899ebf93174c518a18f951bbf5c05c42ae0a5e744d7", "test fixture", True),
+              ("androidprogressive.jpg", lepton + "images/androidprogressive.jpg", "9530c3e37a522cfb0025f3b53bc67ea2a5754d1ccd29cf72ea31751e4e8bb144", "test fixture", True),
+          ]
+
+          def digest(path):
+              hasher = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      hasher.update(chunk)
+              return hasher.hexdigest()
+
+          def measure(mode, src, dest, original_size, metric):
+              while metric.exists():
+                  metric.unlink()
+              dest.unlink(missing_ok=True)
+              start = time.perf_counter()
+              p = subprocess.run(
+                  ["/usr/bin/time", "-f", "%M", "-o", str(metric),
+                   "./target/release/will-lepton-benchmark",
+                   mode, str(src), str(dest), str(original_size)],
+                  capture_output=True,
+                  timeout=90,
+              )
+              seconds = time.perf_counter() - start
+              if p.returncode != 0:
+                  raise RuntimeError(p.stderr.decode(errors="replace").strip()[:500])
+              peak = int(metric.read_text().splitlines()[-1]) / 1024
+              return seconds, peak
+
+          report = []
+          for name, url, expected, dimensions, progressive in fixtures:
+              entry = {"image": name, "dimensions": dimensions, "progressive": progressive}
+              report.append(entry)
+              src = pathlib.Path("inputs") / name
+              compressed = pathlib.Path("encoded.lep")
+              restored = pathlib.Path("restored.jpg")
+              metric = pathlib.Path("rss.txt")
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as response, src.open("wb") as target:
+                      length = 0
+                      while block := response.read(65536):
+                          length += len(block)
+                          if length > 10 * 1024 * 1024:
+                              raise RuntimeError("fixture exceeds image size limit")
+                          target.write(block)
+                  if digest(src) != expected:
+                      raise RuntimeError("fixture SHA-256 mismatch")
+
+                  size = src.stat().st_size
+                  entry["originalbytes"] = size
+                  enc, dec = [], []
+                  sizes = []
+                  for _ in range(3):
+                      enc.append(measure("encode", src, compressed, size, metric))
+                      sizes.append(compressed.stat().st_size)
+                      dec.append(measure("decode", compressed, restored, size, metric))
+                      if restored.stat().st_size != size or digest(restored) != expected:
+                          raise RuntimeError("byte-for-byte recovery failed")
+                  if len(set(sizes)) != 1:
+                      raise RuntimeError("compressed size was inconsistent")
+
+                  # GZIP storage-size baseline (not a performance measurement).
+                  gz = gzip.compress(src.read_bytes(), compresslevel=6, mtime=0)
+                  entry.update({
+                      "status": "verified",
+                      "storedbytes": sizes[0],
+                      "savingspercent": round(100 * (1 - sizes[0] / size), 2),
+                      "gzip_savingspercent": round(100 * (1 - min(size, len(gz)) / size), 2),
+                      "encode_ms": round(statistics.median(r[0] for r in enc) * 1000, 1),
+                      "decode_ms": round(statistics.median(r[0] for r in dec) * 1000, 1),
+                      "encode_peak_rss_mib": round(max(r[1] for r in enc), 2),
+                      "decode_peak_rss_mib": round(max(r[1] for r in dec), 2),
+                      "exactmatch": True,
+                  })
+              except Exception as e:
+                  entry["status"] = "failed"
+                  entry["error"] = str(e)[:500]
+                  entry["exactmatch"] = False
+              finally:
+                  compressed.unlink(missing_ok=True)
+                  restored.unlink(missing_ok=True)
+                  metric.unlink(missing_ok=True)
+              print("RESULT", json.dumps(entry), flush=True)
+
+          matched = [x for x in report if x["status"] == "verified"]
+          baseline = [x for x in report[:4] if x["status"] == "verified"]
+          all_baseline = len(baseline) == 4
+          weighted = None
+          if all_baseline:
+              original = sum(x["originalbytes"] for x in baseline)
+              stored = sum(min(x["originalbytes"], x["storedbytes"]) for x in baseline)
+              weighted = round(100 * (1 - stored / original), 2)
+
+          lines = [
+              "# Will Lepton JPEG benchmark",
+              "Microsoft lepton_jpeg 0.5.8; one thread; one partition; 3 independent processes per direction.",
+              "",
+              "| Sample | Original bytes | Stored bytes | Saved | GZIP saved | Encode ms | Decode ms | Encode RAM MiB | Decode RAM MiB | Exact? |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+          ]
+          for x in report:
+              if x["status"] != "verified":
+                  lines.append(f"| {x['image']} | — | — | — | — | — | — | — | — | FAILED |")
+              else:
+                  lines.append(
+                      f"| {x['image']} | {x['originalbytes']} | {x['storedbytes']} | "
+                      f"{x['savingspercent']}% | {x['gzip_savingspercent']}% | "
+                      f"{x['encode_ms']} | {x['decode_ms']} | {x['encode_peak_rss_mib']} | "
+                      f"{x['decode_peak_rss_mib']} | YES |"
+                  )
+          lines += ["", f"Verified samples: {len(matched)}/{len(report)}."]
+          if all_baseline:
+              lines.append(f"**Four-camera-image weighted savings: {weighted}%.**")
+          lines += [
+              "",
+              "RAM is peak standalone Linux-process RSS; timings include process startup and output file flush.",
+              "These measurements are not Flutter app RAM, a mobile benchmark, battery measurements, or a mobile integration test.",
+              "No Will application files, private images or credentials were accessed.",
+          ]
+          for x in report:
+              if x["status"] != "verified":
+                  lines.append(f"- {x['image']}: {x['error']}")
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(summary)
+          if len(matched) != len(report):
+              raise SystemExit("One or more recovery tests failed; inspect results above.")
+          PY
+
+      - name: Check Rust code for mobile targets
+        shell: bash
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$BENCHDIR"
+          failed=0
+          for target in aarch64-linux-android aarch64-apple-ios; do
+            if rustup target add --toolchain stable "$target" &&
+              rustup run stable cargo check --target "$target"; then
+              echo "$target Rust target type-check passed." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "$target Rust target type-check failed. See logs." >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done
+          echo "Type-checking is not mobile linking, Flutter integration or device execution." >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
