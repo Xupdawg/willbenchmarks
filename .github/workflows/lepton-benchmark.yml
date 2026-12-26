@@ -14,13 +14,12 @@ jobs:
   benchmark:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      BENCHDIR: ${{ runner.temp }}/will-lepton-benchmark
     steps:
       - name: Prepare pinned Rust benchmark
         shell: bash
         run: |
           set -euo pipefail
+          BENCHDIR="$RUNNER_TEMP/will-lepton-benchmark"
           mkdir -p "$BENCHDIR/src" "$BENCHDIR/inputs"
           cd "$BENCHDIR"
 
@@ -150,6 +149,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          BENCHDIR="$RUNNER_TEMP/will-lepton-benchmark"
           cd "$BENCHDIR"
           python3 - <<'PY'
           import gzip
@@ -306,6 +306,7 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+          BENCHDIR="$RUNNER_TEMP/will-lepton-benchmark"
           cd "$BENCHDIR"
           failed=0
           for target in aarch64-linux-android aarch64-apple-ios; do
