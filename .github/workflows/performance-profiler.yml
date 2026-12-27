@@ -1,0 +1,63 @@
+name: Performance profiler smoke test
+on:
+  push:
+    branches: [performance-profiler, main]
+    paths:
+      - 'ios/**'
+      - 'lib/**'
+      - 'test/**'
+      - 'pubspec.yaml'
+      - '.github/workflows/performance-profiler.yml'
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'lib/**'
+      - 'test/**'
+      - 'pubspec.yaml'
+      - '.github/workflows/performance-profiler.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.8'
+          cache: true
+      - name: Verify native aggregation
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror ios/Classes/WBMetrics.c test/metrics_test.c -lm -o "$RUNNER_TEMP/wb-metrics-test"
+          "$RUNNER_TEMP/wb-metrics-test"
+      - name: Verify Dart interface
+        run: |
+          flutter pub get
+          flutter analyze lib test/performance_test.dart
+          flutter test test/performance_test.dart
+      - name: Compile native iOS plugin in temporary host
+        run: |
+          flutter create --platforms=ios --org com.will.bench --project-name profiler_smoke "$RUNNER_TEMP/profiler_smoke"
+          cd "$RUNNER_TEMP/profiler_smoke"
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          p = Path('pubspec.yaml')
+          p.write_text(p.read_text().replace('dependencies:\n', 'dependencies:\n  willbenchmarks:\n    path: ' + os.environ['GITHUB_WORKSPACE'] + '\n', 1))
+          PYTHON
+          flutter pub get
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:willbenchmarks/willbenchmarks.dart';
+          void main() => runApp(MaterialApp(home: Scaffold(body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => openperformancebenchmark(context),
+              child: const Text('Benchmark'),
+            ),
+          ))));
+          DART
+          flutter build ios --release --no-codesign
